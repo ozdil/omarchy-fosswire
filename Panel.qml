@@ -1,4 +1,6 @@
 import QtQuick
+import QtQuick.Controls as QQC
+import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -20,16 +22,15 @@ Panel {
   readonly property var barIdentity: hostWidget || root
 
   // ---- Settings (inline on the shell.json bar entry) and the saved language.
-  readonly property int count: Math.max(3, Math.min(30, parseInt(setting("count", 12), 10) || 12))
-  readonly property int refreshMinutes: Math.max(5, parseInt(setting("refreshMinutes", 30), 10) || 30)
+  readonly property int count: Model.clampInt(setting("count", 12), 12, 3, 30)
+  readonly property int refreshMinutes: Model.clampInt(setting("refreshMinutes", 30), 30, 5, 1440)
   property string savedLanguage: ""
   property string seenAt: ""
-  // A display language set explicitly in Omarchy, where the shell has one.
-  // Not I18n.currentLocale: Omarchy only ships English and Turkish, so it
-  // reports "en" on, say, a German PC.
+  // Live display language set explicitly in Omarchy 4.6 (~/.config/omarchy/language),
+  // falling back to configuredLocale on older shells.
   readonly property string shellLanguage: {
     var i18n = Commons.I18n
-    return (i18n && i18n.configuredLocale) || ""
+    return (i18n && (i18n.language || i18n.configuredLocale)) || ""
   }
   // The PC's language from its locale (LANGUAGE, LC_ALL, LC_MESSAGES, LANG),
   // else Qt's idea of it.
@@ -43,27 +44,57 @@ Panel {
   readonly property bool rightToLeft: Model.isRightToLeft(lang)
 
   function tr(key) { return Strings.t(root.lang, key) }
+  function ltr(text) { return Model.isolateLtr(text, root.lang) }
 
   // ---- Data. The last good copy stays on screen when a refresh fails.
   property var feed: null
   property var securityData: null
   property var items: []
   property var advisories: []
-  property bool loading: false
-  property bool failed: false
+  readonly property bool feedLoading: feedProc.running
+  readonly property bool securityLoading: securityProc.running
+  readonly property bool loading: feedLoading || securityLoading
+  property bool feedFailed: false
+  property bool securityFailed: false
+  readonly property bool failed: feedFailed
+
+  property string feedBuffer: ""
+  property bool feedStreamDone: false
+  property bool feedExited: false
+  property int feedExitCode: 0
+
+  property string securityBuffer: ""
+  property bool securityStreamDone: false
+  property bool securityExited: false
+  property int securityExitCode: 0
+
+  property bool savePending: false
 
   property int cursor: -1
   property bool pickingLanguage: false
   property bool showingAbout: false
   property bool showingCve: false
 
+  readonly property bool activeLoading: root.showingCve ? root.securityLoading : root.feedLoading
+  readonly property bool activeFailed: root.showingCve ? root.securityFailed : root.feedFailed
+  readonly property int activeCount: root.showingCve ? root.advisories.length : root.items.length
+  readonly property string statusKey: {
+    if (root.activeFailed) {
+      if (root.showingCve) return root.activeCount > 0 ? "staleCve" : "failedCve"
+      return root.activeCount > 0 ? "stale" : "failed"
+    }
+    if (root.activeLoading && root.activeCount === 0) return root.showingCve ? "loadingCve" : "loading"
+    if (!root.activeLoading && root.activeCount === 0) return root.showingCve ? "emptyCve" : "empty"
+    return ""
+  }
+
   // Shown on the bar: the newest headline.
   readonly property string headline: items.length ? items[0].title : ""
   // Stories newer than the newest one seen in the panel: the bar glyph lights up.
   readonly property bool unseen: Model.hasUnseen(items, seenAt)
 
-  readonly property color fg: root.barForeground
-  readonly property color dim: Qt.darker(root.barForeground, 1.4)
+  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
+  readonly property color dim: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.65)
   readonly property string fontFamily: (root.bar && root.bar.fontFamily) || (Style.font && Style.font.family) || "JetBrainsMono Nerd Font"
 
   function open() {
@@ -71,11 +102,13 @@ Panel {
     root.showingAbout = false
     var activeList = root.showingCve ? root.advisories : root.items
     root.cursor = activeList.length ? 0 : -1
+    if (scroll) scroll.contentY = 0
     root.controller.show()
-    if (root.unseen) {
+    if (root.unseen && root.items.length && root.items[0].publishedAt) {
       root.seenAt = root.items[0].publishedAt
       root.saveState()
     }
+    Qt.callLater(function() { if (root.opened && keyCatcher) keyCatcher.forceActiveFocus() })
   }
 
   function close() {
@@ -99,31 +132,91 @@ Panel {
     root.items = Model.buildItems(root.feed, root.count)
     root.advisories = Model.buildAdvisories(root.securityData, root.count)
     var activeList = root.showingCve ? root.advisories : root.items
-    if (root.cursor >= activeList.length) root.cursor = activeList.length - 1
+    if (!activeList.length) root.cursor = -1
+    else if (root.cursor >= activeList.length) root.cursor = activeList.length - 1
+    else if (root.cursor < 0 && root.opened) root.cursor = 0
   }
 
   function refresh() {
-    root.loading = true
-    if (!feedProc.running) feedProc.running = true
-    if (!securityProc.running) securityProc.running = true
+    if (!feedProc.running) {
+      root.feedBuffer = ""
+      root.feedStreamDone = false
+      root.feedExited = false
+      root.feedExitCode = 0
+      feedProc.running = true
+    }
+    if (!securityProc.running) {
+      root.securityBuffer = ""
+      root.securityStreamDone = false
+      root.securityExited = false
+      root.securityExitCode = 0
+      securityProc.running = true
+    }
   }
 
+  function finalizeFeed() {
+    if (!root.feedStreamDone || !root.feedExited) return
+    var raw = root.feedBuffer
+    root.feedBuffer = ""
+    if (root.feedExitCode !== 0) {
+      root.feedFailed = true
+      return
+    }
+    var parsed = Model.parseObject(raw, Model.MAX_FEED_BYTES)
+    if (!parsed || !Array.isArray(parsed.articles)) {
+      root.feedFailed = true
+      return
+    }
+    root.feed = parsed
+    root.feedFailed = false
+    root.rebuild()
+  }
+
+  function finalizeSecurity() {
+    if (!root.securityStreamDone || !root.securityExited) return
+    var raw = root.securityBuffer
+    root.securityBuffer = ""
+    if (root.securityExitCode !== 0) {
+      root.securityFailed = true
+      return
+    }
+    var parsed = Model.parseObject(raw, Model.MAX_FEED_BYTES)
+    if (!parsed || !Array.isArray(parsed.advisories)) {
+      root.securityFailed = true
+      return
+    }
+    root.securityData = parsed
+    root.securityFailed = false
+    root.rebuild()
+  }
 
   function setLanguage(lang) {
     if (!Model.isLanguage(lang)) return
-    root.savedLanguage = lang
+    root.savedLanguage = String(lang).trim().toLowerCase()
     root.saveState()
   }
 
   function saveState() {
-    saveProc.command = ["sh", "-c", "mkdir -p \"$(dirname \"$1\")\" && printf '%s' \"$2\" > \"$1\"", "sh",
-      root.statePath, Model.serializeState(root.savedLanguage, root.seenAt)]
+    if (!root.statePath) return
+    if (saveProc.running) {
+      root.savePending = true
+      return
+    }
+    var payload = Model.serializeState(root.savedLanguage, root.seenAt)
+    saveProc.command = [
+      "sh", "-c",
+      "dir=$(dirname -- \"$1\") && mkdir -p -- \"$dir\" && tmp=$(mktemp \"$dir/.fosswire.XXXXXX\") && { printf '%s' \"$2\" > \"$tmp\" && mv -f -- \"$tmp\" \"$1\" || { rm -f -- \"$tmp\"; exit 1; }; }",
+      "sh",
+      root.statePath,
+      payload
+    ]
     saveProc.running = true
   }
 
   function openUrl(url) {
-    if (!url) return
-    Quickshell.execDetached(["xdg-open", url])
+    var safe = Model.safeHttpsUrl(url, Model.ALLOWED_HOSTS)
+    if (!safe) return
+    Quickshell.execDetached(["xdg-open", "--", safe])
     root.close()
   }
 
@@ -139,13 +232,25 @@ Panel {
     root.cursor = Math.max(0, Math.min(activeList.length - 1, next))
   }
 
+  function ensureRowVisible(rowItem) {
+    if (!rowItem || !rowItem.parent || !body || !scroll) return
+    var top = rowItem.mapToItem(body, 0, 0).y
+    if (top < scroll.contentY) {
+      scroll.contentY = Math.max(0, top)
+    } else if (top + rowItem.height > scroll.contentY + scroll.height) {
+      var maxY = Math.max(0, scroll.contentHeight - scroll.height)
+      scroll.contentY = Math.min(maxY, top + rowItem.height - scroll.height)
+    }
+  }
+
   // Today's stories show their time; older ones their date, in the reading
   // language's own month names.
   function formatWhen(iso) {
+    if (!iso) return ""
     var date = new Date(iso)
     if (isNaN(date.getTime())) return ""
     var now = new Date()
-    if (date.toDateString() === now.toDateString()) return Qt.formatTime(date, "HH:mm")
+    if (date.toDateString() === now.toDateString()) return root.ltr(Qt.formatTime(date, "HH:mm"))
     return date.toLocaleDateString(Qt.locale(root.lang), "d MMM")
   }
 
@@ -154,18 +259,30 @@ Panel {
   onShowingCveChanged: {
     var activeList = root.showingCve ? root.advisories : root.items
     root.cursor = activeList.length ? 0 : -1
+    if (scroll) scroll.contentY = 0
+  }
+  onOpenedChanged: {
+    if (root.opened) {
+      Qt.callLater(function() { if (root.opened && keyCatcher) keyCatcher.forceActiveFocus() })
+    }
   }
 
-  readonly property string statePath: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state"))
-    + "/omarchy/settings/fosswire.json"
+  readonly property string statePath: {
+    var xdg = Quickshell.env("XDG_STATE_HOME") || ""
+    if (xdg.charAt(0) === "/") return xdg + "/omarchy/settings/fosswire.json"
+    var home = Quickshell.env("HOME") || ""
+    if (home.charAt(0) === "/") return home + "/.local/state/omarchy/settings/fosswire.json"
+    return ""
+  }
 
   FileView {
     id: stateFile
     path: root.statePath
-    watchChanges: true
+    watchChanges: root.statePath !== ""
     printErrors: false
-    onFileChanged: reload()
+    onFileChanged: if (root.statePath !== "") reload()
     onLoaded: {
+      if (!root.statePath) return
       var state = Model.parseState(text())
       root.savedLanguage = state.language
       root.seenAt = state.seenAt
@@ -178,38 +295,48 @@ Panel {
 
   Process {
     id: saveProc
-    onExited: stateFile.reload()
+    onExited: {
+      if (root.savePending) {
+        root.savePending = false
+        root.saveState()
+      } else if (root.statePath !== "") {
+        stateFile.reload()
+      }
+    }
   }
 
   Process {
     id: feedProc
-    command: ["curl", "-fsS", "--compressed", "--max-time", "15", Model.feedUrl()]
+    command: ["curl", "-fsS", "--proto", "=https", "--compressed", "--connect-timeout", "10", "--max-time", "15", "--max-filesize", String(Model.MAX_FEED_BYTES), "--", Model.feedUrl()]
+    onExited: function(exitCode) {
+      root.feedExited = true
+      root.feedExitCode = exitCode
+      root.finalizeFeed()
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var parsed = Model.parseObject(text)
-        root.loading = false
-        if (!parsed || !Array.isArray(parsed.articles)) {
-          root.failed = true
-          return
-        }
-        root.feed = parsed
-        root.failed = false
-        root.rebuild()
+        root.feedBuffer = text
+        root.feedStreamDone = true
+        root.finalizeFeed()
       }
     }
   }
 
   Process {
     id: securityProc
-    command: ["curl", "-fsS", "--compressed", "--max-time", "15", Model.securityUrl()]
+    command: ["curl", "-fsS", "--proto", "=https", "--compressed", "--connect-timeout", "10", "--max-time", "15", "--max-filesize", String(Model.MAX_FEED_BYTES), "--", Model.securityUrl()]
+    onExited: function(exitCode) {
+      root.securityExited = true
+      root.securityExitCode = exitCode
+      root.finalizeSecurity()
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var parsed = Model.parseObject(text)
-        if (!parsed || !Array.isArray(parsed.advisories)) return
-        root.securityData = parsed
-        root.rebuild()
+        root.securityBuffer = text
+        root.securityStreamDone = true
+        root.finalizeSecurity()
       }
     }
   }
@@ -255,24 +382,24 @@ Panel {
         else root.openItem(root.cursor)
       }
       onTextKey: function(text, modifiers) {
+        if (text === "a") { root.showingAbout = !root.showingAbout; return }
+        if (root.showingAbout) return
         if (text === "r") root.refresh()
         else if (text === "o") root.openUrl(root.showingCve ? Model.securityPageUrl() : Model.homeUrl())
         else if (text === "c") root.showingCve = !root.showingCve
         else if (text === "L") root.pickingLanguage = !root.pickingLanguage
-        else if (text === "a") root.showingAbout = !root.showingAbout
       }
 
       // ---- About: version, developer, license and support links, read from manifest.json.
       AboutCard {
         id: about
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
+        anchors.fill: parent
         visible: root.showingAbout
         manifestUrl: Qt.resolvedUrl("manifest.json")
         repoUrl: Model.REPO_URL
         foreground: root.fg
         accent: Commons.Color.accent
+        rightToLeft: root.rightToLeft
         fontFamily: root.fontFamily
         labels: Strings.table(root.lang)
         description: root.tr("description")
@@ -287,7 +414,9 @@ Panel {
         contentHeight: body.implicitHeight
         clip: true
         boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
         interactive: contentHeight > height
+        QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
 
         Column {
           id: body
@@ -301,27 +430,32 @@ Panel {
 
             readonly property real buttonSize: Style.space(30)
 
-            Row {
+            RowLayout {
               id: brand
               anchors.left: parent.left
+              anchors.right: actions.left
+              anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(10)
 
               SiteLogo {
-                anchors.verticalCenter: parent.verticalCenter
+                Layout.alignment: Qt.AlignVCenter
                 implicitHeight: Math.round(brandName.implicitHeight * 1.15)
               }
 
               Text {
                 id: brandName
-                anchors.verticalCenter: parent.verticalCenter
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.alignment: Qt.AlignVCenter
                 textFormat: Text.PlainText
-                text: "FOSSWIRE"
+                text: root.ltr("FOSSWIRE")
                 color: Commons.Color.accent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.title
                 font.bold: true
                 font.letterSpacing: 1
+                elide: Text.ElideRight
               }
             }
 
@@ -354,7 +488,7 @@ Panel {
               PanelActionButton {
                 anchors.verticalCenter: parent.verticalCenter
                 size: parent.parent.buttonSize
-                iconText: root.lang.toUpperCase()
+                iconText: root.ltr(root.lang.toUpperCase())
                 tooltipText: root.tr("language")
                 foreground: root.fg
                 fontFamily: root.fontFamily
@@ -380,6 +514,7 @@ Panel {
             visible: root.pickingLanguage
             width: parent.width
             spacing: Style.space(6)
+            clip: true
 
             Repeater {
               model: Model.LANGUAGES
@@ -396,7 +531,7 @@ Panel {
                   id: chipLabel
                   anchors.centerIn: parent
                   textFormat: Text.PlainText
-                  text: Model.LANGUAGE_NAMES[modelData]
+                  text: modelData === "ar" ? (Model.LANGUAGE_NAMES[modelData] || modelData) : root.ltr(Model.LANGUAGE_NAMES[modelData] || modelData)
                   color: root.fg
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -419,18 +554,18 @@ Panel {
           PanelSeparator { foreground: root.fg }
 
           PanelSectionHeader {
-            text: root.tr(root.showingCve ? "cveRadar" : "latest").toUpperCase()
+            text: Model.upperForLocale(root.tr(root.showingCve ? "cveRadar" : "latest"), root.lang)
             foreground: root.fg
             fontFamily: root.fontFamily
           }
 
           Text {
-            visible: !root.showingCve && (root.loading && !root.items.length || root.failed)
+            visible: root.statusKey !== ""
             width: parent.width
             textFormat: Text.PlainText
             wrapMode: Text.WordWrap
-            text: root.failed ? root.tr(root.items.length ? "stale" : "failed") : root.tr("loading")
-            color: root.failed ? Commons.Color.urgent : root.dim
+            text: root.statusKey !== "" ? root.tr(root.statusKey) : ""
+            color: root.activeFailed ? Commons.Color.urgent : root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
           }
@@ -451,6 +586,7 @@ Panel {
                 readonly property bool selected: index === root.cursor
 
                 width: parent.width
+                clip: true
                 implicitHeight: cveRowText.implicitHeight + Style.spacing.rowPaddingX
                 foreground: root.fg
                 hasCursor: selected
@@ -467,7 +603,7 @@ Panel {
                   Text {
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: "[" + cveRow.modelData.severity + "] " + cveRow.modelData.cveId + " · " + cveRow.modelData.title
+                    text: root.ltr(["[" + cveRow.modelData.severity + "] " + cveRow.modelData.cveId, cveRow.modelData.title].filter(Boolean).join(" · "))
                     color: cveRow.modelData.severity === "CRITICAL" ? Commons.Color.urgent : root.fg
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -481,7 +617,7 @@ Panel {
                     visible: cveRow.selected && cveRow.modelData.summary !== ""
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: cveRow.modelData.summary
+                    text: root.ltr(cveRow.modelData.summary)
                     color: root.fg
                     opacity: 0.85
                     font.family: root.fontFamily
@@ -494,7 +630,7 @@ Panel {
                   Text {
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: [cveRow.modelData.product, root.formatWhen(cveRow.modelData.publishedAt)].filter(Boolean).join("  ·  ")
+                    text: [root.ltr(cveRow.modelData.product), root.formatWhen(cveRow.modelData.publishedAt)].filter(Boolean).join("  ·  ")
                     color: root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -509,6 +645,8 @@ Panel {
                   onEntered: root.cursor = cveRow.index
                   onClicked: root.openItem(cveRow.index)
                 }
+
+                onSelectedChanged: if (selected) Qt.callLater(function() { root.ensureRowVisible(cveRow) })
               }
             }
           }
@@ -529,6 +667,7 @@ Panel {
                 readonly property bool selected: index === root.cursor
 
                 width: parent.width
+                clip: true
                 implicitHeight: rowText.implicitHeight + Style.spacing.rowPaddingX
                 foreground: root.fg
                 hasCursor: selected
@@ -545,7 +684,7 @@ Panel {
                   Text {
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: row.modelData.title
+                    text: root.ltr(row.modelData.title)
                     color: root.fg
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -559,7 +698,7 @@ Panel {
                     visible: row.selected && row.modelData.takeaway !== ""
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: row.modelData.takeaway
+                    text: root.ltr(row.modelData.takeaway)
                     color: root.fg
                     opacity: 0.85
                     font.family: root.fontFamily
@@ -572,7 +711,7 @@ Panel {
                   Text {
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: [row.modelData.source, root.formatWhen(row.modelData.publishedAt)].filter(Boolean).join("  ·  ")
+                    text: [root.ltr(row.modelData.source), root.formatWhen(row.modelData.publishedAt)].filter(Boolean).join("  ·  ")
                     color: root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -588,12 +727,7 @@ Panel {
                   onClicked: root.openItem(row.index)
                 }
 
-                onSelectedChanged: if (selected) Qt.callLater(function() {
-                  var top = row.mapToItem(body, 0, 0).y
-                  if (top < scroll.contentY) scroll.contentY = top
-                  else if (top + row.height > scroll.contentY + scroll.height)
-                    scroll.contentY = Math.min(top + row.height - scroll.height, scroll.contentHeight - scroll.height)
-                })
+                onSelectedChanged: if (selected) Qt.callLater(function() { root.ensureRowVisible(row) })
               }
             }
           }
@@ -602,6 +736,7 @@ Panel {
 
           CursorSurface {
             width: parent.width
+            clip: true
             implicitHeight: siteLabel.implicitHeight + Style.spacing.rowPaddingX
             foreground: root.fg
             hasCursor: siteMouse.containsMouse
@@ -609,13 +744,16 @@ Panel {
             Text {
               id: siteLabel
               anchors.left: parent.left
+              anchors.right: parent.right
               anchors.leftMargin: Style.spacing.rowPaddingX
+              anchors.rightMargin: Style.spacing.rowPaddingX
               anchors.verticalCenter: parent.verticalCenter
               textFormat: Text.PlainText
               text: "󰖟  " + (root.showingCve ? root.tr("cveRadar") : root.tr("openSite"))
               color: root.fg
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
+              elide: Text.ElideRight
             }
 
             MouseArea {

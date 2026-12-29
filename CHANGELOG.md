@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.5.0 (2026-12-29)
+
+- Omarchy 4.6 / Qt 6.12 compatibility: live language switching via `Commons.I18n.language`
+  (falling back to `configuredLocale`), theme-safe dim text opacity for both dark and light
+  themes, `Commons.Color.foreground` default for `FossLogo`, `root.barSize` clamping on
+  vertical bars, and full `barWidget.schema` definitions for all inline settings.
+- Security hardening: strict HTTPS URL validation (host allowlist for `fosswire.org` in the
+  bar/panel and RFC hostname/port/control-character checks in `AboutCard.qml`), `--` argument
+  separators for `xdg-open` and `curl`, `curl --proto =https` with bounded `--max-filesize`,
+  bounded JSON parsing, slug validation, safe HTML entity decoding (`String.fromCodePoint`
+  bounds + bidi/control character stripping), atomic state writes with queued saves, and
+  absolute-path validation for `XDG_STATE_HOME` / `HOME`.
+- UI & localization polish: added missing `coffee` label and loading/empty/error/stale state
+  messages for both News and CVE Radar views across all 17 languages, Arabic LTR isolation
+  (`\u2066...\u2069`) for Latin tokens/CVE IDs/URLs/times, Turkish/Azeri locale-aware
+  uppercasing, scrollbars and overflow-safe layouts across header/footer/About card,
+  CVE row scroll-into-view, and keyboard shortcut guards while the About card is open.
+- Added Node.js built-in test suite (`tests/model.test.mjs`) and GitHub Actions CI workflow
+  (`.github/workflows/ci.yml`).
+
 ## 1.4.0 (2026-10-27)
 
 - fosswire.org is English only since 2026-10-26: the news is shown in English and links open

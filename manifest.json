@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "org.fosswire.news",
   "name": "FOSSWire",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "Ozan Özdil (ozdil)",
   "license": "MIT",
   "description": "Latest open source and open hardware news from fosswire.org in the top bar, with the interface in 17 languages.",
@@ -23,7 +23,51 @@
       "refreshMinutes": 30
     },
     "schema": [
-      { "key": "language", "type": "string", "label": "Interface language (auto follows the PC language, or a language code)" }
+      {
+        "key": "language",
+        "type": "string",
+        "label": "Interface language (auto follows the PC language, or a language code)",
+        "defaultValue": "auto"
+      },
+      {
+        "key": "icon",
+        "type": "string",
+        "label": "Bar icon (logo for the fosswire.org mark, or text / Nerd Font glyph)",
+        "defaultValue": "logo"
+      },
+      {
+        "key": "showHeadline",
+        "type": "boolean",
+        "label": "Show the newest headline on horizontal bars",
+        "defaultValue": false
+      },
+      {
+        "key": "maxChars",
+        "type": "integer",
+        "label": "Maximum headline characters on the bar",
+        "min": 10,
+        "max": 120,
+        "step": 2,
+        "defaultValue": 42
+      },
+      {
+        "key": "count",
+        "type": "integer",
+        "label": "Maximum headlines and advisories in the panel",
+        "min": 3,
+        "max": 30,
+        "step": 1,
+        "defaultValue": 12
+      },
+      {
+        "key": "refreshMinutes",
+        "type": "integer",
+        "label": "Refresh interval (minutes)",
+        "min": 5,
+        "max": 1440,
+        "step": 5,
+        "defaultValue": 30
+      }
     ]
   }
 }

@@ -18,12 +18,16 @@ BarWidget {
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
 
   readonly property bool showHeadline: setting("showHeadline", false) === true && !root.vertical
-  readonly property int maxChars: Math.max(10, parseInt(setting("maxChars", 42), 10) || 42)
+  readonly property int maxChars: Model.clampInt(setting("maxChars", 42), 42, 10, 120)
   readonly property string headline: panelLoader.item ? panelLoader.item.headline : ""
   readonly property string lang: panelLoader.item ? panelLoader.item.lang : "en"
   // The fosswire.org logo by default; the `icon` setting swaps in any text or
   // Nerd Font glyph instead.
-  readonly property string mark: String(setting("icon", "logo")) || "logo"
+  readonly property string mark: {
+    var raw = setting("icon", "logo")
+    var s = raw === null || raw === undefined ? "" : String(raw).trim()
+    return s || "logo"
+  }
   readonly property bool useLogo: mark === "logo"
   readonly property bool headlineShown: showHeadline && headline !== ""
   readonly property bool unseen: panelLoader.item ? panelLoader.item.unseen === true : false
@@ -68,17 +72,21 @@ BarWidget {
     bar: root.bar
     // With the logo, an em space holds its place in the label.
     text: (root.useLogo ? "\u2003" : root.mark)
-      + (root.headlineShown ? "  " + Model.truncate(root.headline, root.maxChars) : "")
+      + (root.headlineShown ? "  " + Model.isolateLtr(Model.truncate(root.headline, root.maxChars), root.lang) : "")
     labelVisible: !root.useLogo || root.headlineShown
-    fixedWidth: root.useLogo && !root.headlineShown && !root.vertical ? Style.bar.iconSlot : -1
+    fixedWidth: root.useLogo && !root.headlineShown && !root.vertical && Style.bar ? Style.bar.iconSlot : -1
     active: root.unseen
     activeColor: Commons.Color.accent
-    tooltipText: root.opened ? "" : (root.headline || Strings.t(root.lang, "tooltip"))
+    tooltipText: root.opened ? "" : (root.headline !== "" ? Model.isolateLtr(root.headline, root.lang) : Strings.t(root.lang, "tooltip"))
 
     FossLogo {
       visible: root.useLogo
       // Matches the glyphs around it: newer shells have iconSize, 4.0.4 only iconFont.
-      implicitHeight: Math.round((Style.bar.iconSize || Style.bar.iconFont || 13) * 0.92)
+      readonly property real iconBase: (Style.bar && (Style.bar.iconSize || Style.bar.iconFont)) || 13
+      readonly property real rawHeight: Math.round(iconBase * 0.92)
+      implicitHeight: root.vertical && root.barSize > 0
+        ? Math.max(10, Math.min(rawHeight, root.barSize - 4))
+        : rawHeight
       x: root.headlineShown ? button.scaledHorizontalMargin : (button.width - width) / 2
       anchors.verticalCenter: parent.verticalCenter
       color: button.active ? button.activeColor : button.foreground
@@ -86,7 +94,10 @@ BarWidget {
 
     onPressed: function(b) {
       if (b === Qt.MiddleButton) root.refresh()
-      else if (b === Qt.RightButton) Quickshell.execDetached(["xdg-open", Model.homeUrl()])
+      else if (b === Qt.RightButton) {
+        var safe = Model.safeHttpsUrl(Model.homeUrl(), Model.ALLOWED_HOSTS)
+        if (safe) Quickshell.execDetached(["xdg-open", "--", safe])
+      }
       else root.toggle()
     }
   }

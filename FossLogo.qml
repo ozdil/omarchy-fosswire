@@ -1,5 +1,7 @@
 import QtQuick
 import QtQuick.Shapes
+import qs.Commons
+import qs.Commons as Commons
 
 // The fosswire.org logo mark (web/public/logo.svg) without its tile: the
 // wire-drawn F with its two nodes, stroked in one color so it follows the bar
@@ -9,7 +11,7 @@ import QtQuick.Shapes
 Item {
   id: root
 
-  property color color: "white"
+  property color color: Commons.Color.foreground
 
   // The mark's bounds in logo units, strokes included.
   readonly property real markWidth: 264
